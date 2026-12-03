@@ -1,0 +1,102 @@
+name: PR 237 patched Electron (Linux x64)
+run-name: "PR 237 Electron 44.5.1 · ${{ github.ref_name }}"
+
+on:
+  push:
+    branches:
+      - ci/pr237-linux-x64-preflight
+      - ci/pr237-linux-x64-build
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    if: github.repository == 'bline/terminal-browser'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.ref_name == 'ci/pr237-linux-x64-build' && 360 || 12 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PR_HEAD: 35fb4295ef1c1dd815ff72575d64534cd5a14451
+      ELECTRON_VERSION: '44.5.1'
+      PATCHES_KEY: 8e6617bddbd2ad62
+      MIN_FREE_BYTES: '100000000000'
+    steps:
+      - name: Record available build space before cleanup
+        run: |
+          df -h "$RUNNER_TEMP"
+          df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ' > "$RUNNER_TEMP/disk-before"
+
+      - name: Remove unused image software
+        uses: thiagokokada/free-disk-space@44f33bad836ef29fc1fde0e3a1700e3dc8d637b8
+        timeout-minutes: 5
+        with:
+          apt: 'false'
+          gcc: 'false'
+          llvm: 'false'
+          node: 'false'
+          python: 'false'
+
+      - name: Check out the original PR source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.PR_HEAD }}
+          persist-credentials: false
+
+      - name: Set up Node.js 22 after cleanup
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Check runner, source, and disk budget
+        run: |
+          df -h "$RUNNER_TEMP"
+          free -h
+          test "$(uname -m)" = x86_64
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -d ' ')
+          printf 'Available in build filesystem: %s → %s bytes (minimum %s)\n' \
+            "$(<"$RUNNER_TEMP/disk-before")" "$available" "$MIN_FREE_BYTES" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'Runner CPU threads: %s\n' "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(node -p 'require("./pixel/packages/pixel/package.json").config.electron')" = "$ELECTRON_VERSION"
+          test "$(bash pixel/electron/scripts/patches-key.sh "$ELECTRON_VERSION")" = "$PATCHES_KEY"
+          printf 'PR source %s; Electron %s; patches %s\n' "$PR_HEAD" "$ELECTRON_VERSION" "$PATCHES_KEY"
+          node --version
+          npm --version
+          python3 --version
+          command -v file zip unzip
+          sudo -n apt-get check
+          printf '#include <cstdlib>\nint main() { return EXIT_SUCCESS; }\n' | g++ -x c++ - -o "$RUNNER_TEMP/compiler-probe"
+          "$RUNNER_TEMP/compiler-probe"
+          if (( available < MIN_FREE_BYTES )); then
+            echo '::error::Insufficient disk space on the build filesystem after cleanup'
+            exit 1
+          fi
+
+      - name: Build and verify patched Electron
+        if: github.ref_name == 'ci/pr237-linux-x64-build'
+        run: |
+          export ELECTRON_BUILD_DIR="$RUNNER_TEMP/electron-build"
+          bash pixel/electron/scripts/build.sh "$ELECTRON_VERSION" "$RUNNER_TEMP/out" linux-x64
+          cd "$RUNNER_TEMP/out"
+          sha256sum --check SHASUMS256.txt
+
+      - name: Upload the Linux x64 artifact
+        if: github.ref_name == 'ci/pr237-linux-x64-build'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: patched-electron-linux-x64-${{ env.PATCHES_KEY }}
+          path: |
+            ${{ runner.temp }}/out/electron-v${{ env.ELECTRON_VERSION }}-linux-x64.zip
+            ${{ runner.temp }}/out/electron.d.ts
+            ${{ runner.temp }}/out/SHASUMS256.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Record final build filesystem usage
+        if: ${{ always() && github.ref_name == 'ci/pr237-linux-x64-build' }}
+        run: df -h "$RUNNER_TEMP"
