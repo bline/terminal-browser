@@ -1,0 +1,290 @@
+diff --git a/docs/api/web-contents.md b/docs/api/web-contents.md
+index 00bcfc0..f6d336f 100644
+--- a/docs/api/web-contents.md
++++ b/docs/api/web-contents.md
+@@ -623,6 +623,17 @@ Emitted when the `WebContents` gains focus.
+ The `focus` event is also emitted when switching between windows or apps for the
+ `WebContents` that has focus within its window.
+ 
++#### Event: 'clipboard-text-committed'
++
++Returns:
++
++* `event` Event
++* `text` string - Committed plain text.
++
++Emitted in Ozone headless mode after an allowed clipboard write from the
++active main frame with transient user activation. Off-the-record documents,
++subframes, and text longer than 16,384 UTF-16 code units do not emit this event.
++
+ #### Event: 'devtools-open-url'
+ 
+ Returns:
+diff --git a/patches/chromium/.patches b/patches/chromium/.patches
+index d9a9429..7e95878 100644
+--- a/patches/chromium/.patches
++++ b/patches/chromium/.patches
+@@ -295,3 +295,4 @@ cherry-pick-367ca4e72512.patch
+ fix_allow_webcontentsimpl_centerselection_on_all_platforms.patch
+ cherry-pick-24028b0e4b22.patch
+ build_pass_the_repack_allowlist_relative_to_the_build_dir.patch
++notify_text_observer_after_clipboard_commit.patch
+diff --git a/patches/chromium/notify_text_observer_after_clipboard_commit.patch b/patches/chromium/notify_text_observer_after_clipboard_commit.patch
+new file mode 100644
+index 0000000..7873ec6
+--- /dev/null
++++ b/patches/chromium/notify_text_observer_after_clipboard_commit.patch
+@@ -0,0 +1,214 @@
++diff --git a/content/browser/renderer_host/clipboard_host_impl.cc b/content/browser/renderer_host/clipboard_host_impl.cc
++index a75eeba..ac92cd5 100644
++--- a/content/browser/renderer_host/clipboard_host_impl.cc
+++++ b/content/browser/renderer_host/clipboard_host_impl.cc
++@@ -991,6 +991,8 @@ void ClipboardHostImpl::WriteImage(const SkBitmap& bitmap) {
++
++ void ClipboardHostImpl::CommitWrite() {
++   if (!IsWriteAllowed()) {
+++    pending_approved_text_.reset();
+++    block_text_observer_ = pending_writes_ != 0;
++     clipboard_writer_->Reset();
++     ResetClipboardWriter();
++     pending_commit_write_ = false;
++@@ -1011,7 +1013,12 @@ void ClipboardHostImpl::CommitWrite() {
++   if (!browser_context || browser_context->IsOffTheRecord()) {
++     clipboard_writer_->MarkAsOffTheRecord();
++   }
+++  auto approved_text = std::exchange(pending_approved_text_, std::nullopt);
+++  const bool report_text = !std::exchange(block_text_observer_, false);
++   ResetClipboardWriter();
+++  if (report_text && approved_text) {
+++    context_->OnTextCopiedToClipboard(*approved_text);
+++  }
++ }
++
++ bool ClipboardHostImpl::IsPasteAllowed() {
++@@ -1171,6 +1178,7 @@ void ClipboardHostImpl::OnCopyCustomFormatAllowedResult(
++   context_->AddSourceDataToClipboardWriter(*clipboard_writer_);
++
++   if (replacement_data) {
+++    block_text_observer_ = true;
++     clipboard_writer_->WriteText(std::move(*replacement_data));
++   } else {
++     // The `format` is mapped to user agent defined web custom format before
++@@ -1235,6 +1243,7 @@ void ClipboardHostImpl::OnCopyHtmlAllowedResult(
++   context_->AddSourceDataToClipboardWriter(*clipboard_writer_);
++
++   if (replacement_data) {
+++    block_text_observer_ = true;
++     clipboard_writer_->WriteText(std::move(*replacement_data));
++   } else {
++     clipboard_writer_->WriteHTML(data.html, source_url.spec());
++@@ -1258,10 +1267,14 @@ void ClipboardHostImpl::OnCopyAllowedResult(
++   if (replacement_data) {
++     // `replacement_data` having a value implies the copy was not allowed and
++     // that a warning message should instead be put into the clipboard.
+++    block_text_observer_ = true;
++     clipboard_writer_->WriteText(std::move(*replacement_data));
++   } else if (data_type == ui::ClipboardFormatType::PlainTextType()) {
++     // This branch should be reached only after `WriteText()` is called.
++     clipboard_writer_->WriteText(data.text);
+++    if (!block_text_observer_) {
+++      pending_approved_text_ = data.text;
+++    }
++   } else if (data_type == ui::ClipboardFormatType::SvgType()) {
++     // This branch should be reached only after `WriteSvg()` is called.
++     clipboard_writer_->WriteSvg(data.svg);
++@@ -1281,13 +1294,6 @@ void ClipboardHostImpl::OnCopyAllowedResult(
++   if (pending_commit_write_) {
++     CommitWrite();
++   }
++-
++-  // Notify the observer that the write was committed to the clipboard. We do
++-  // this only for text copies but it can be extended to other types if needed.
++-  if (!replacement_data &&
++-      data_type == ui::ClipboardFormatType::PlainTextType()) {
++-    context_->OnTextCopiedToClipboard(data.text);
++-  }
++ }
++
++ void ClipboardHostImpl::ResetClipboardWriter() {
++diff --git a/content/browser/renderer_host/clipboard_host_impl.h b/content/browser/renderer_host/clipboard_host_impl.h
++index 617a7e1..98e6534 100644
++--- a/content/browser/renderer_host/clipboard_host_impl.h
+++++ b/content/browser/renderer_host/clipboard_host_impl.h
++@@ -386,6 +386,11 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
++   // called when the last pending `Write*` call is made.
++   bool pending_commit_write_ = false;
++
+++  std::optional<std::u16string> pending_approved_text_;
+++  // Do not report a batch with policy replacement or callbacks left over
+++  // from a rejected CommitWrite().
+++  bool block_text_observer_ = false;
+++
++   // Tracks whether this instance is currently observing clipboard changes.
++   bool listening_to_clipboard_ = false;
++
++diff --git a/content/browser/renderer_host/clipboard_host_impl_unittest.cc b/content/browser/renderer_host/clipboard_host_impl_unittest.cc
++index dfd349a..6aa509f 100644
++--- a/content/browser/renderer_host/clipboard_host_impl_unittest.cc
+++++ b/content/browser/renderer_host/clipboard_host_impl_unittest.cc
++@@ -8,11 +8,14 @@
++ #include <stdint.h>
++
++ #include <algorithm>
+++#include <optional>
++ #include <string>
+++#include <utility>
++ #include <vector>
++
++ #include "base/files/file_path.h"
++ #include "base/files/scoped_temp_dir.h"
+++#include "base/functional/bind.h"
++ #include "base/functional/callback_helpers.h"
++ #include "base/memory/raw_ptr.h"
++ #include "base/memory/raw_ref.h"
++@@ -2262,7 +2265,13 @@ class FakeClipboardContext : public ClipboardHostImpl::Context {
++       ClipboardHostImpl::IsClipboardPasteAllowedCallback callback) override {
++     std::move(callback).Run(std::move(clipboard_paste_data));
++   }
++-  void OnTextCopiedToClipboard(const std::u16string&) override {}
+++  void OnTextCopiedToClipboard(const std::u16string& text) override {
+++    copy_notifications_.emplace_back(
+++        text, ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+++                  ui::ClipboardBuffer::kCopyPaste));
+++  }
+++
+++  const auto& copy_notifications() const { return copy_notifications_; }
++
++ #if BUILDFLAG(IS_CHROMEOS)
++   bool IncludeAllTypesWhenFilesPresent() override { return false; }
++@@ -2274,6 +2283,8 @@ class FakeClipboardContext : public ClipboardHostImpl::Context {
++   bool can_read_ = true;
++   bool can_write_ = true;
++   bool can_observe_changes_ = true;
+++  std::vector<std::pair<std::u16string, ui::ClipboardSequenceNumberToken>>
+++      copy_notifications_;
++ };
++
++ class ClipboardHostImplContextTest : public RenderViewHostTestHarness {
++@@ -2380,6 +2391,83 @@ TEST_F(ClipboardHostImplContextTest, WriteGatedOnContext) {
++   EXPECT_EQ(u"allowed", ReadTextFromSystemClipboard());
++ }
++
+++TEST_F(ClipboardHostImplContextTest, ReportsFinalTextOnlyAfterCommit) {
+++  WriteTextToSystemClipboard(u"initial");
+++  const auto initial_sequence =
+++      ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+++          ui::ClipboardBuffer::kCopyPaste);
+++  mojo_clipboard()->WriteText(u"first");
+++  mojo_clipboard()->WriteText(u"last");
+++  mojo_clipboard().FlushForTesting();
+++  EXPECT_TRUE(context().copy_notifications().empty());
+++  EXPECT_EQ(u"initial", ReadTextFromSystemClipboard());
+++
+++  mojo_clipboard()->CommitWrite();
+++  mojo_clipboard().FlushForTesting();
+++  const auto& notifications = context().copy_notifications();
+++  ASSERT_EQ(notifications.size(), 1u);
+++  EXPECT_EQ(notifications[0].first, u"last");
+++  EXPECT_NE(notifications[0].second, initial_sequence);
+++  EXPECT_EQ(notifications[0].second,
+++            ui::Clipboard::GetForCurrentThread()->GetSequenceNumber(
+++                ui::ClipboardBuffer::kCopyPaste));
+++  EXPECT_EQ(u"last", ReadTextFromSystemClipboard());
+++}
+++
+++TEST_F(ClipboardHostImplContextTest, DeniedCommitDoesNotReportText) {
+++  WriteTextToSystemClipboard(u"initial");
+++  mojo_clipboard()->WriteText(u"no longer allowed");
+++  mojo_clipboard().FlushForTesting();
+++  context().set_can_write(false);
+++  mojo_clipboard()->CommitWrite();
+++  mojo_clipboard().FlushForTesting();
+++
+++  EXPECT_TRUE(context().copy_notifications().empty());
+++  EXPECT_EQ(u"initial", ReadTextFromSystemClipboard());
+++
+++  context().set_can_write(true);
+++  mojo_clipboard()->WriteText(u"next");
+++  mojo_clipboard()->CommitWrite();
+++  mojo_clipboard().FlushForTesting();
+++  const auto& notifications = context().copy_notifications();
+++  ASSERT_EQ(notifications.size(), 1u);
+++  EXPECT_EQ(notifications[0].first, u"next");
+++}
+++
+++TEST_F(ClipboardHostImplContextTest, ReplacedHtmlSuppressesTextNotification) {
+++  class PolicyClient : public TestContentBrowserClient {
+++   public:
+++    void IsClipboardCopyAllowedByPolicy(
+++        const ClipboardEndpoint& source,
+++        const ui::ClipboardMetadata& metadata,
+++        const ClipboardPasteData& data,
+++        IsClipboardCopyAllowedCallback callback) override {
+++      if (metadata.format_type == ui::ClipboardFormatType::HtmlType()) {
+++        finish_html = base::BindOnce(std::move(callback), metadata.format_type,
+++                                     data);
+++      } else {
+++        std::move(callback).Run(metadata.format_type, data, std::nullopt);
+++      }
+++    }
+++
+++    base::OnceCallback<void(std::optional<std::u16string>)> finish_html;
+++  } policy;
+++  ScopedContentBrowserClientSetting setting(&policy);
+++  WriteTextToSystemClipboard(u"initial");
+++
+++  mojo_clipboard()->WriteText(u"original");
+++  mojo_clipboard()->WriteHtml(u"<b>original</b>", GURL());
+++  mojo_clipboard()->CommitWrite();
+++  mojo_clipboard().FlushForTesting();
+++  ASSERT_TRUE(policy.finish_html);
+++  EXPECT_EQ(u"initial", ReadTextFromSystemClipboard());
+++  EXPECT_TRUE(context().copy_notifications().empty());
+++
+++  std::move(policy.finish_html).Run(std::u16string(u"blocked by policy"));
+++  EXPECT_EQ(u"blocked by policy", ReadTextFromSystemClipboard());
+++  EXPECT_TRUE(context().copy_notifications().empty());
+++}
+++
++ TEST_F(ClipboardHostImplContextTest, ListenerGatedOnContext) {
++   MockClipboardListener ignored_listener;
++   EXPECT_CALL(ignored_listener, OnClipboardDataChanged).Times(0);
+diff --git a/shell/browser/api/electron_api_web_contents.cc b/shell/browser/api/electron_api_web_contents.cc
+index c151707..ed9d1b3 100644
+--- a/shell/browser/api/electron_api_web_contents.cc
++++ b/shell/browser/api/electron_api_web_contents.cc
+@@ -2539,6 +2539,21 @@ void WebContents::DidAcquireFullscreen(content::RenderFrameHost* rfh) {
+   set_fullscreen_frame(rfh);
+ }
+ 
++void WebContents::OnTextCopiedToClipboard(
++    content::RenderFrameHost* render_frame_host,
++    const std::u16string& copied_text) {
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "ozone-platform") != "headless" ||
++      !render_frame_host->IsInPrimaryMainFrame() ||
++      !render_frame_host->IsActive() ||
++      !render_frame_host->HasTransientUserActivation() ||
++      render_frame_host->GetBrowserContext()->IsOffTheRecord() ||
++      copied_text.empty() || copied_text.size() > 16'384) {
++    return;
++  }
++  Emit("clipboard-text-committed", copied_text);
++}
++
+ void WebContents::OnWebContentsFocused(
+     content::RenderWidgetHost* render_widget_host) {
+   Emit("focus");
+diff --git a/shell/browser/api/electron_api_web_contents.h b/shell/browser/api/electron_api_web_contents.h
+index 92531dd..488672f 100644
+--- a/shell/browser/api/electron_api_web_contents.h
++++ b/shell/browser/api/electron_api_web_contents.h
+@@ -753,6 +753,8 @@ class WebContents final : public ExclusiveAccessContext,
+   void DidChangeThemeColor() override;
+   void OnCursorChanged(const ui::Cursor& cursor) override;
+   void DidAcquireFullscreen(content::RenderFrameHost* rfh) override;
++  void OnTextCopiedToClipboard(content::RenderFrameHost* render_frame_host,
++                               const std::u16string& copied_text) override;
+   void OnWebContentsFocused(
+       content::RenderWidgetHost* render_widget_host) override;
+   void OnWebContentsLostFocus(
