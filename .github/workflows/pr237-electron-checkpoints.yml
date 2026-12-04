@@ -1,0 +1,65 @@
+name: PR 237 patched Electron with checkpoints
+run-name: PR 237 Electron 44.5.1 Linux x64 checkpoints
+
+on:
+  push:
+    branches: [ci/pr237-linux-x64-checkpoints]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr237-electron-checkpoints
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare and checkpoint a small compile
+    if: github.repository == 'bline/terminal-browser'
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: prepare
+      save_checkpoint: electron-prepared
+
+  compile_1:
+    name: Compile slice 1
+    needs: prepare
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: compile
+      restore_checkpoint: electron-prepared
+      save_checkpoint: electron-slice-1
+
+  compile_2:
+    name: Compile slice 2
+    needs: compile_1
+    if: needs.compile_1.outputs.state == 'partial'
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: compile
+      restore_checkpoint: electron-slice-1
+      save_checkpoint: electron-slice-2
+
+  compile_3:
+    name: Compile slice 3 if needed
+    needs: compile_2
+    if: needs.compile_2.outputs.state == 'partial'
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: compile
+      restore_checkpoint: electron-slice-2
+      save_checkpoint: electron-slice-3
+      last_slice: true
+
+  package:
+    name: Package the completed Linux x64 build
+    needs: [compile_1, compile_2, compile_3]
+    if: >-
+      ${{ !cancelled() && !failure() && (needs.compile_1.outputs.state == 'built' ||
+      needs.compile_2.outputs.state == 'built' || needs.compile_3.outputs.state == 'built') }}
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: package
+      restore_checkpoint: >-
+        ${{ needs.compile_3.outputs.state == 'built' && 'electron-slice-3' ||
+        needs.compile_2.outputs.state == 'built' && 'electron-slice-2' || 'electron-slice-1' }}
