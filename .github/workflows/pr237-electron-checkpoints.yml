@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: pr237-electron-checkpoints
@@ -50,16 +51,3 @@ jobs:
       restore_checkpoint: electron-slice-2
       save_checkpoint: electron-slice-3
       last_slice: true
-
-  package:
-    name: Package the completed Linux x64 build
-    needs: [compile_1, compile_2, compile_3]
-    if: >-
-      ${{ !cancelled() && !failure() && (needs.compile_1.outputs.state == 'built' ||
-      needs.compile_2.outputs.state == 'built' || needs.compile_3.outputs.state == 'built') }}
-    uses: ./.github/workflows/pr237-electron-slice.yml
-    with:
-      phase: package
-      restore_checkpoint: >-
-        ${{ needs.compile_3.outputs.state == 'built' && 'electron-slice-3' ||
-        needs.compile_2.outputs.state == 'built' && 'electron-slice-2' || 'electron-slice-1' }}

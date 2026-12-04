@@ -8,7 +8,12 @@ on:
         type: string
       restore_checkpoint:
         type: string
+      restore_run:
+        type: string
+      restore_artifact:
+        type: string
       save_checkpoint:
+        required: true
         type: string
       last_slice:
         type: boolean
@@ -18,10 +23,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   linux-x64:
-    if: github.repository == 'bline/terminal-browser' && github.ref == 'refs/heads/ci/pr237-linux-x64-checkpoints'
+    if: >-
+      github.repository == 'bline/terminal-browser' &&
+      (github.ref == 'refs/heads/ci/pr237-linux-x64-checkpoints' ||
+       github.ref == 'refs/heads/ci/pr237-linux-x64-resume')
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.phase == 'compile' && 360 || 90 }}
     defaults:
@@ -67,8 +76,25 @@ jobs:
           node-version: '22.23.5'
           package-manager-cache: false
 
-      - name: Check runner tools, source, and available disk
+      - name: Check build inputs, runner tools, source, and available disk
+        env:
+          BUILD_PHASE: ${{ inputs.phase }}
+          RESTORE_NAME: ${{ inputs.restore_checkpoint }}
+          RESTORE_RUN: ${{ inputs.restore_run }}
+          RESTORE_ARTIFACT: ${{ inputs.restore_artifact }}
         run: |
+          if [[ "$BUILD_PHASE" == prepare ]]; then
+            test -z "$RESTORE_NAME$RESTORE_RUN$RESTORE_ARTIFACT"
+          elif [[ "$BUILD_PHASE" == compile ]]; then
+            if [[ -n "$RESTORE_RUN" ]]; then
+              [[ -z "$RESTORE_NAME" && "$RESTORE_RUN" =~ ^[0-9]+$ && "$RESTORE_ARTIFACT" =~ ^[0-9]+$ ]]
+            else
+              [[ -n "$RESTORE_NAME" && -z "$RESTORE_ARTIFACT" ]]
+            fi
+          else
+            echo "::error::Unknown phase: $BUILD_PHASE"
+            exit 1
+          fi
           if ! command -v zstd >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y zstd
@@ -83,11 +109,21 @@ jobs:
           name: ${{ inputs.restore_checkpoint }}
           path: ${{ runner.temp }}/pr237-checkpoint-in
 
+      - name: Download the pinned recovery checkpoint
+        if: inputs.restore_run != ''
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.restore_run }}
+          artifact-ids: ${{ inputs.restore_artifact }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pr237-checkpoint-in
+
       - name: Restore checkpoint and verify Ninja skips compiled work
-        if: inputs.restore_checkpoint != ''
+        if: inputs.phase == 'compile'
         env:
-          BUILD_PHASE: ${{ inputs.phase }}
-        run: python3 ci-source/.github/scripts/pr237-electron-checkpoint.py restore "$BUILD_PHASE"
+          ORIGIN_RUN: ${{ inputs.restore_run || github.run_id }}
+        run: python3 ci-source/.github/scripts/pr237-electron-checkpoint.py restore "$ORIGIN_RUN"
 
       - name: Sync, generate, and compile a small object from the Electron target
         if: inputs.phase == 'prepare'
@@ -99,13 +135,13 @@ jobs:
         run: python3 ci-source/.github/scripts/pr237-electron-checkpoint.py compile
 
       - name: Archive the build tree and record its checksum
-        if: inputs.save_checkpoint != ''
+        if: inputs.phase == 'prepare' || steps.compile.outputs.state == 'partial'
         env:
           CHECKPOINT_STATUS: ${{ inputs.phase == 'prepare' && 'prepared' || steps.compile.outputs.state }}
         run: python3 ci-source/.github/scripts/pr237-electron-checkpoint.py save "$CHECKPOINT_STATUS"
 
       - name: Upload the checkpoint
-        if: inputs.save_checkpoint != ''
+        if: inputs.phase == 'prepare' || steps.compile.outputs.state == 'partial'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: ${{ inputs.save_checkpoint }}
@@ -114,12 +150,12 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-      - name: Package and verify patched Electron
-        if: inputs.phase == 'package'
+      - name: Package and verify patched Electron on the linking runner
+        if: steps.compile.outputs.state == 'built'
         run: python3 ci-source/.github/scripts/pr237-electron-checkpoint.py package
 
       - name: Upload the Linux x64 Electron artifact
-        if: inputs.phase == 'package'
+        if: steps.compile.outputs.state == 'built'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: patched-electron-linux-x64-${{ env.PATCHES_KEY }}
@@ -134,7 +170,7 @@ jobs:
       - name: Report exhausted compile slices
         if: inputs.last_slice && steps.compile.outputs.state == 'partial'
         run: |
-          echo '::error::The build has work remaining after three slices; the last checkpoint was uploaded.'
+          echo '::error::The allotted compile time ended with work remaining; the checkpoint was uploaded.'
           exit 1
 
       - name: Record final disk usage

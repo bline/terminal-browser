@@ -1,0 +1,26 @@
+name: Resume PR 237 patched Electron
+run-name: Resume PR 237 Electron 44.5.1 Linux x64 from slice 2
+
+on:
+  push:
+    branches: [ci/pr237-linux-x64-resume]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr237-electron-resume
+  cancel-in-progress: false
+
+jobs:
+  finish:
+    name: Resume and package Linux x64
+    if: github.repository == 'bline/terminal-browser'
+    uses: ./.github/workflows/pr237-electron-slice.yml
+    with:
+      phase: compile
+      restore_run: '47270419397'
+      restore_artifact: '15856901753'
+      save_checkpoint: electron-recovery-partial
+      last_slice: true

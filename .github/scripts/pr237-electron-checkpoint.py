@@ -202,12 +202,13 @@ class Build:
         (self.transfer_out / MANIFEST).write_text(json.dumps(manifest) + "\n")
         report(f"Saved a {archive.stat().st_size}-byte checkpoint ({status}, {remaining} Ninja steps queued)")
 
-    def restore(self, mode):
+    def restore(self, origin_run):
         archive = self.transfer_in / ARCHIVE
         manifest = json.loads((self.transfer_in / MANIFEST).read_text())
-        valid_statuses = {"built"} if mode == "package" else {"prepared", "partial"}
-        if manifest["identity"] != self.identity or manifest["status"] not in valid_statuses:
-            raise ValueError("Checkpoint does not match this run, checkout, filesystem path or stage")
+        expected = self.identity | {"run": origin_run}
+        valid_statuses = {"prepared", "partial"} if origin_run == self.identity["run"] else {"partial"}
+        if manifest["identity"] != expected or manifest["status"] not in valid_statuses:
+            raise ValueError("Checkpoint does not match the expected run, checkout, filesystem path or stage")
         if sha256(archive) != manifest["sha256"]:
             raise ValueError("Checkpoint SHA-256 mismatch")
         self.state.mkdir()
@@ -231,8 +232,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("verify", "prepare", "compile", "package"):
         commands.add_parser(name)
-    commands.add_parser("save").add_argument("status", choices=("prepared", "partial", "built"))
-    commands.add_parser("restore").add_argument("mode", choices=("compile", "package"))
+    commands.add_parser("save").add_argument("status", choices=("prepared", "partial"))
+    commands.add_parser("restore").add_argument("origin_run")
     args = parser.parse_args()
     build = Build(Path(os.environ["RUNNER_TEMP"]), Path("pr-source"))
     values = [v for k, v in vars(args).items() if k != "command"]
