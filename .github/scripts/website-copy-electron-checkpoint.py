@@ -16,6 +16,7 @@ WITNESS = "obj/third_party/abseil-cpp/absl/base/base/cycleclock.o"
 ARCHIVE = "electron-tree.tar.zst"
 MANIFEST = "checkpoint.json"
 NO_WORK = "ninja: no work to do."
+REGENERATING = re.compile(r"(?m)^\[0/1\] Regenerating ninja files(?:\.\.\.)? *$")
 
 
 def report(message):
@@ -161,16 +162,30 @@ class Build:
         capture = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if capture_output else {}
         return checked(self.ninja_command(*args), cwd=self.chromium, env=self.ninja_env, **capture).stdout
 
+    def refresh_manifest_after_compile(self):
+        output = self.run_ninja("-n", "build.ninja", capture_output=True)
+        if NO_WORK in output.splitlines():
+            return
+        if not REGENERATING.search(output):
+            raise ValueError(f"Unexpected Ninja manifest dry-run:\n{output}")
+        report("Refreshing the GN-generated Ninja manifest before checkpointing")
+        self.run_ninja("build.ninja")
+        output = self.run_ninja("-n", "build.ninja", capture_output=True)
+        if NO_WORK not in output.splitlines():
+            raise ValueError(f"Ninja manifest is still dirty after regeneration:\n{output}")
+
     def remaining(self):
         output = self.run_ninja("-n", "electron", capture_output=True)
+        if REGENERATING.search(output):
+            raise ValueError(f"Cannot count Ninja work while the manifest needs regeneration:\n{output}")
         queued = len(re.findall(r"(?m)^\[\d+/\d+\]", output))
-        if not queued and NO_WORK not in output:
+        if not queued and NO_WORK not in output.splitlines():
             raise ValueError(f"Unexpected Ninja dry-run:\n{output}")
         return queued
 
     def verify_witness(self):
         output = self.run_ninja("-n", "-d", "explain", WITNESS, capture_output=True)
-        if NO_WORK not in output:
+        if NO_WORK not in output.splitlines():
             raise ValueError(f"Previously compiled object needs rebuilding:\n{output}")
 
     def prepare(self):
@@ -187,22 +202,28 @@ class Build:
         print(f"Ninja has {before} steps queued; stopping this slice after at most {budget} seconds", flush=True)
         command = ["timeout", "--foreground", "--kill-after=5m", "--signal=INT", f"{budget}s", *self.ninja_command("electron")]
         code = subprocess.run(command, cwd=self.chromium, env=self.ninja_env).returncode
+        if code not in (0, 124):
+            raise subprocess.CalledProcessError(code, command)
+        self.refresh_manifest_after_compile()
+        self.verify_witness()
+        after = self.remaining()
         if code == 0:
+            if after != 0:
+                raise ValueError(f"Ninja exited successfully but still has {after} steps queued")
             state = "built"
-        elif code == 124:
-            after = self.remaining()
+        else:
             if after >= before:
                 raise ValueError(f"Ninja timed out without reducing the remaining work ({before} → {after})")
             report(f"Ninja paused at the slice deadline: {before} → {after} queued steps")
             state = "partial"
-        else:
-            raise subprocess.CalledProcessError(code, command)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"state={state}", file=output)
 
     def save(self, status):
         self.verify_witness()
         remaining = self.remaining()
+        if status == "built" and remaining != 0:
+            raise ValueError(f"Cannot save a built checkpoint with {remaining} steps queued")
         self.transfer_out.mkdir()
         archive = self.transfer_out / ARCHIVE
         pipe(
