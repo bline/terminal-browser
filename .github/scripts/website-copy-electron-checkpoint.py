@@ -16,6 +16,7 @@ WITNESS = "obj/third_party/abseil-cpp/absl/base/base/cycleclock.o"
 ARCHIVE = "electron-tree.tar.zst"
 MANIFEST = "checkpoint.json"
 NO_WORK = "ninja: no work to do."
+MAX_COMPILE_PASSES = 3
 REGENERATING = re.compile(r"(?m)^\[0/1\] Regenerating ninja files(?:\.\.\.)? *$")
 
 
@@ -174,13 +175,18 @@ class Build:
         if NO_WORK not in output.splitlines():
             raise ValueError(f"Ninja manifest is still dirty after regeneration:\n{output}")
 
-    def remaining(self):
-        output = self.run_ninja("-n", "electron", capture_output=True)
+    def remaining(self, *, explain=False):
+        args = ("-n", "-d", "explain") if explain else ("-n",)
+        output = self.run_ninja(*args, "electron", capture_output=True)
         if REGENERATING.search(output):
             raise ValueError(f"Cannot count Ninja work while the manifest needs regeneration:\n{output}")
         queued = len(re.findall(r"(?m)^\[\d+/\d+\]", output))
         if not queued and NO_WORK not in output.splitlines():
             raise ValueError(f"Unexpected Ninja dry-run:\n{output}")
+        if explain and queued:
+            reasons = [line for line in output.splitlines() if line.startswith("ninja explain: ")]
+            if reasons:
+                print("Ninja dry-run reasons (up to eight):\n" + "\n".join(reasons[:8]), flush=True)
         return queued
 
     def verify_witness(self):
@@ -195,27 +201,36 @@ class Build:
         self.verify_witness()
 
     def compile(self):
-        before = self.remaining()
-        budget = int(os.environ["COMPILE_DEADLINE"]) - int(time.time())
-        if budget <= 0:
-            raise ValueError("Build slice has no compile time left after restore")
-        print(f"Ninja has {before} steps queued; stopping this slice after at most {budget} seconds", flush=True)
-        command = ["timeout", "--foreground", "--kill-after=5m", "--signal=INT", f"{budget}s", *self.ninja_command("electron")]
-        code = subprocess.run(command, cwd=self.chromium, env=self.ninja_env).returncode
-        if code not in (0, 124):
-            raise subprocess.CalledProcessError(code, command)
-        self.refresh_manifest_after_compile()
-        self.verify_witness()
-        after = self.remaining()
-        if code == 0:
-            if after != 0:
-                raise ValueError(f"Ninja exited successfully but still has {after} steps queued")
-            state = "built"
+        before = queued = self.remaining()
+        deadline = int(os.environ["COMPILE_DEADLINE"])
+        state = "partial"
+        for attempt in range(1, MAX_COMPILE_PASSES + 1):
+            budget = int(deadline - time.time())
+            if budget <= 0:
+                if attempt == 1:
+                    raise ValueError("Build slice has no compile time left after restore")
+                break
+            print(f"Ninja pass {attempt}: {queued} steps queued, {budget} seconds left in this slice", flush=True)
+            command = ["timeout", "--foreground", "--kill-after=5m", "--signal=INT", f"{budget}s", *self.ninja_command("electron")]
+            code = subprocess.run(command, cwd=self.chromium, env=self.ninja_env).returncode
+            if code not in (0, 124):
+                raise subprocess.CalledProcessError(code, command)
+            self.refresh_manifest_after_compile()
+            self.verify_witness()
+            queued = self.remaining(explain=code == 0)
+            if code == 124:
+                break
+            if queued == 0:
+                state = "built"
+                break
+            report(f"Ninja pass {attempt} exited successfully, but the current manifest still queues {queued} steps")
         else:
-            if after >= before:
-                raise ValueError(f"Ninja timed out without reducing the remaining work ({before} → {after})")
-            report(f"Ninja paused at the slice deadline: {before} → {after} queued steps")
-            state = "partial"
+            raise ValueError(f"Ninja did not converge after {MAX_COMPILE_PASSES} successful passes ({queued} steps still queued)")
+
+        if state == "partial":
+            if queued >= before:
+                raise ValueError(f"Ninja timed out without reducing the remaining work ({before} → {queued})")
+            report(f"Ninja paused at the slice deadline: {before} → {queued} queued steps")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"state={state}", file=output)
 
